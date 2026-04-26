@@ -1,0 +1,36 @@
+# Python
+backend/venv/
+backend/__pycache__/
+backend/*.pyc
+*.py[cod]
+.Python
+
+# モデルキャッシュ（数GB）
+~/.cache/huggingface/
+
+# Node.js
+glasses-app/node_modules/
+glasses-app/dist/
+glasses-app/out.ehpk
+
+# ビルド成果物
+*.ehpk
+
+# 環境変数
+.env
+.env.local
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ログ
+*.log
+npm-debug.log*
