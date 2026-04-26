@@ -15,6 +15,11 @@ import {
 } from './whisper-client';
 
 // ---- State ----
+const MAX_ROLLING_SECONDS = 15;  // Keep max 15 seconds of audio
+const SEND_INTERVAL_MS = 1000;   // Send every 1 second
+const MIN_SAMPLES = 3200;        // Min 0.2s of audio to send
+const SAMPLE_RATE = 16000;
+
 interface AppState {
   bridge: GlassesBridge | null;
   client: WhisperClient | null;
@@ -23,9 +28,12 @@ interface AppState {
   glassesConnected: boolean;
   isRecording: boolean;
   isProcessing: boolean;
+  isRequestInFlight: boolean;
   transcriptHistory: TranscriptionChunk[];
   currentSubtitle: string;
-  pcmBuffer: Int16Array[];
+  rollingBuffer: Int16Array;       // Continuous rolling audio buffer
+  rollingBufferLen: number;        // How many samples are written
+  pcmIncoming: Int16Array[];       // Incoming chunks before merge
   recordingInterval: ReturnType<typeof setInterval> | null;
   audioUnsubscribe: (() => void) | null;
 }
@@ -38,9 +46,12 @@ const state: AppState = {
   glassesConnected: false,
   isRecording: false,
   isProcessing: false,
+  isRequestInFlight: false,
   transcriptHistory: [],
   currentSubtitle: '',
-  pcmBuffer: [],
+  rollingBuffer: new Int16Array(MAX_ROLLING_SECONDS * SAMPLE_RATE),
+  rollingBufferLen: 0,
+  pcmIncoming: [],
   recordingInterval: null,
   audioUnsubscribe: null,
 };
@@ -285,6 +296,41 @@ function attachEventListeners() {
   });
 }
 
+// ---- Rolling Buffer Helpers ----
+function mergeIncomingAudio() {
+  // Merge incoming PCM chunks into the rolling buffer
+  if (state.pcmIncoming.length === 0) return;
+
+  // Calculate total new samples
+  let newSamples = 0;
+  for (const chunk of state.pcmIncoming) {
+    newSamples += chunk.length;
+  }
+
+  const maxSamples = MAX_ROLLING_SECONDS * SAMPLE_RATE;
+  const currentLen = state.rollingBufferLen;
+  const totalLen = currentLen + newSamples;
+
+  if (totalLen > maxSamples) {
+    // Shift older audio out to make room
+    const keep = maxSamples - newSamples;
+    if (keep > 0) {
+      // Move the tail of current buffer to the front
+      state.rollingBuffer.copyWithin(0, currentLen - keep, currentLen);
+      state.rollingBufferLen = keep;
+    } else {
+      state.rollingBufferLen = 0;
+    }
+  }
+
+  // Append new samples
+  for (const chunk of state.pcmIncoming) {
+    state.rollingBuffer.set(chunk, state.rollingBufferLen);
+    state.rollingBufferLen += chunk.length;
+  }
+  state.pcmIncoming = [];
+}
+
 // ---- Recording ----
 async function startRecording() {
   if (!state.client || !state.serverConnected) {
@@ -315,45 +361,45 @@ async function startRecording() {
   }
 
   state.isRecording = true;
-  state.pcmBuffer = [];
+  state.rollingBufferLen = 0;
+  state.pcmIncoming = [];
+  state.isRequestInFlight = false;
 
   // Listen for audio data
   state.audioUnsubscribe = state.bridge.onAudioData((pcm: Uint8Array) => {
-    // PCM is Int16 LE
     const int16 = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 2);
-    state.pcmBuffer.push(new Int16Array(int16));
+    state.pcmIncoming.push(new Int16Array(int16));
   });
 
-  // Send buffered audio every 3 seconds
+  // Send rolling window every 1 second
   state.recordingInterval = setInterval(async () => {
-    if (state.pcmBuffer.length === 0) return;
+    // Merge any incoming audio into the rolling buffer
+    mergeIncomingAudio();
 
-    // Concatenate all buffered chunks
-    const totalLen = state.pcmBuffer.reduce((sum, arr) => sum + arr.length, 0);
-    const combined = new Int16Array(totalLen);
-    let offset = 0;
-    for (const chunk of state.pcmBuffer) {
-      combined.set(chunk, offset);
-      offset += chunk.length;
-    }
-    state.pcmBuffer = [];
+    // Skip if too short
+    if (state.rollingBufferLen < MIN_SAMPLES) return;
 
-    // Skip if too short (< 0.5s of audio at 16kHz)
-    if (combined.length < 8000) return;
+    // Skip if previous request is still in flight (prevent pile-up)
+    if (state.isRequestInFlight) return;
 
-    // Encode to WAV and send
-    const wavBlob = encodeWAV(combined, 16000);
+    // Send the ENTIRE rolling buffer (not just new data)
+    const audioSlice = state.rollingBuffer.slice(0, state.rollingBufferLen);
+    const wavBlob = encodeWAV(audioSlice, SAMPLE_RATE);
+    const duration = (state.rollingBufferLen / SAMPLE_RATE).toFixed(1);
 
+    state.isRequestInFlight = true;
     try {
-      log(`音声を送信中… (${(wavBlob.size / 1024).toFixed(1)} KB)`);
+      log(`送信中… ${duration}秒 (${(wavBlob.size / 1024).toFixed(0)} KB)`);
       const result = await state.client!.transcribeRaw(wavBlob, 'recording.wav');
       handleTranscriptionResult(result);
     } catch (err) {
       log(`文字起こしエラー: ${err}`, 'error');
+    } finally {
+      state.isRequestInFlight = false;
     }
-  }, 3000);
+  }, SEND_INTERVAL_MS);
 
-  log('録音を開始しました。3秒ごとにサーバーへ送信します。', 'success');
+  log('録音を開始しました。ローリングバッファモード（最大15秒）', 'success');
   render();
 }
 
@@ -369,25 +415,16 @@ async function stopRecording() {
   }
 
   // Process remaining buffer
-  if (state.pcmBuffer.length > 0 && state.client) {
-    const totalLen = state.pcmBuffer.reduce((sum, arr) => sum + arr.length, 0);
-    if (totalLen >= 8000) {
-      const combined = new Int16Array(totalLen);
-      let offset = 0;
-      for (const chunk of state.pcmBuffer) {
-        combined.set(chunk, offset);
-        offset += chunk.length;
-      }
-      state.pcmBuffer = [];
-
-      const wavBlob = encodeWAV(combined, 16000);
-      try {
-        log('残りの音声を処理中…');
-        const result = await state.client.transcribeRaw(wavBlob, 'recording.wav');
-        handleTranscriptionResult(result);
-      } catch (err) {
-        log(`最終データの処理エラー: ${err}`, 'error');
-      }
+  mergeIncomingAudio();
+  if (state.rollingBufferLen >= MIN_SAMPLES && state.client) {
+    const audioSlice = state.rollingBuffer.slice(0, state.rollingBufferLen);
+    const wavBlob = encodeWAV(audioSlice, SAMPLE_RATE);
+    try {
+      log('最終バッファを処理中…');
+      const result = await state.client.transcribeRaw(wavBlob, 'recording.wav');
+      handleTranscriptionResult(result);
+    } catch (err) {
+      log(`最終データの処理エラー: ${err}`, 'error');
     }
   }
 
@@ -396,7 +433,8 @@ async function stopRecording() {
   }
 
   state.isRecording = false;
-  state.pcmBuffer = [];
+  state.rollingBufferLen = 0;
+  state.pcmIncoming = [];
 
   log('録音を停止しました。', 'info');
   render();
@@ -428,32 +466,49 @@ async function handleFileUpload(file: File) {
 // ---- Handle Results ----
 function handleTranscriptionResult(result: TranscriptionResult) {
   if (!result.text && (!result.chunks || result.chunks.length === 0)) {
-    log('音声が検出されませんでした。', 'warn');
-    return;
+    return; // Silently skip empty results during rolling mode
   }
 
-  // Add chunks to history
-  if (result.chunks && result.chunks.length > 0) {
-    state.transcriptHistory.push(...result.chunks);
-  } else if (result.text) {
-    state.transcriptHistory.push({
-      text: result.text,
+  const latestText = result.text || result.chunks?.map((c) => c.text).join(' ') || '';
+
+  if (state.isRecording) {
+    // ROLLING MODE: Replace the current live transcription (not append)
+    // The rolling buffer sends the full audio window, so the result IS the full text
+    state.currentSubtitle = latestText;
+
+    // Replace the live transcript entry (keep only one "live" entry)
+    const liveChunk: TranscriptionChunk = {
+      text: latestText,
       speaker_id: undefined,
       timestamp: undefined,
-    });
+    };
+    // Find and replace existing live entry, or add one
+    const liveIdx = state.transcriptHistory.findIndex((c) => c.speaker_id === '__live__');
+    if (liveIdx >= 0) {
+      state.transcriptHistory[liveIdx] = { ...liveChunk, speaker_id: '__live__' };
+    } else {
+      state.transcriptHistory.push({ ...liveChunk, speaker_id: '__live__' });
+    }
+  } else {
+    // FILE UPLOAD / FINAL: Append chunks normally
+    if (result.chunks && result.chunks.length > 0) {
+      state.transcriptHistory.push(...result.chunks);
+    } else if (latestText) {
+      state.transcriptHistory.push({
+        text: latestText,
+        speaker_id: undefined,
+        timestamp: undefined,
+      });
+    }
+    state.currentSubtitle = latestText;
   }
 
   // Update subtitle on glasses
-  const latestText = result.text || result.chunks?.map((c) => c.text).join(' ') || '';
-  if (latestText) {
-    state.currentSubtitle = latestText;
-
-    if (state.bridge) {
-      state.bridge.updateSubtitle(latestText);
-    }
+  if (latestText && state.bridge) {
+    state.bridge.updateSubtitle(latestText);
   }
 
-  log(`テキスト: "${latestText.slice(0, 60)}${latestText.length > 60 ? '…' : ''}"`, 'success');
+  log(`テキスト: "${latestText.slice(0, 80)}${latestText.length > 80 ? '…' : ''}"`, 'success');
   render();
 
   // Scroll transcript to bottom

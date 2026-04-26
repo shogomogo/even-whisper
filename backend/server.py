@@ -1,27 +1,22 @@
 """
-Even Reality Whisper Backend Server
-====================================
-FastAPI server that uses kotoba-whisper-v2.2 for Japanese speech recognition.
-Provides both REST API and WebSocket endpoints for real-time transcription.
+Even Whisper Backend Server — v2 (MLX Ultra-Fast)
+===================================================
+FastAPI server using mlx-whisper for ultra-fast Japanese speech recognition
+on Apple Silicon. ~5-10x faster than PyTorch MPS.
 """
 
 import asyncio
 import io
 import json
 import logging
-import os
-import tempfile
 import time
-from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-import torch
 import uvicorn
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from transformers import pipeline
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -33,9 +28,9 @@ logger = logging.getLogger(__name__)
 # FastAPI App
 # ---------------------------------------------------------------------------
 app = FastAPI(
-    title="Even Reality Whisper API",
-    description="Japanese speech-to-text powered by kotoba-whisper-v2.2",
-    version="1.0.0",
+    title="Even Whisper API (MLX)",
+    description="Ultra-fast Japanese speech-to-text powered by mlx-whisper",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -47,70 +42,45 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Model Loading
+# Model Config
 # ---------------------------------------------------------------------------
-MODEL_ID = "kotoba-tech/kotoba-whisper-v2.2"
-pipe = None  # lazy-loaded
+# whisper-large-v3-turbo: high accuracy + fast inference
+MLX_MODEL = "mlx-community/whisper-large-v3-turbo"
+_model_ready = False
 
 
-def get_pipeline():
-    """Lazy-load the whisper pipeline (first call takes a while)."""
-    global pipe
-    if pipe is not None:
-        return pipe
+def warm_up_model():
+    """Pre-load the MLX Whisper model (first call downloads & compiles)."""
+    global _model_ready
+    import mlx_whisper
 
-    logger.info("Loading model: %s …", MODEL_ID)
+    logger.info("Warming up MLX model: %s …", MLX_MODEL)
     start = time.time()
 
-    # Apple Silicon (MPS) / CUDA / CPU auto-detection
-    if torch.cuda.is_available():
-        device = "cuda:0"
-        torch_dtype = torch.float16
-        model_kwargs = {"attn_implementation": "sdpa"}
-    elif torch.backends.mps.is_available():
-        device = "mps"
-        torch_dtype = torch.float32
-        model_kwargs = {}
-    else:
-        device = "cpu"
-        torch_dtype = torch.float32
-        model_kwargs = {}
-
-    pipe = pipeline(
-        "automatic-speech-recognition",
-        model=MODEL_ID,
-        torch_dtype=torch_dtype,
-        device=device,
-        model_kwargs=model_kwargs,
-        batch_size=8,
-        trust_remote_code=True,
+    # Transcribe 1 second of silence to trigger model download & compilation
+    silence = np.zeros(16000, dtype=np.float32)
+    mlx_whisper.transcribe(
+        silence,
+        path_or_hf_repo=MLX_MODEL,
+        language="ja",
+        verbose=False,
     )
 
     elapsed = time.time() - start
-    logger.info("Model loaded in %.1f s on device=%s", elapsed, device)
-    return pipe
+    logger.info("Model ready in %.1f s", elapsed)
+    _model_ready = True
 
 
 # ---------------------------------------------------------------------------
-# REST Endpoints
+# Audio Helpers
 # ---------------------------------------------------------------------------
-@app.get("/")
-async def root():
-    return {"status": "ok", "model": MODEL_ID}
-
-
-@app.get("/health")
-async def health():
-    return {"status": "healthy", "model_loaded": pipe is not None}
-
-
 def load_audio_bytes(content: bytes, target_sr: int = 16000) -> np.ndarray:
     """Read audio bytes with soundfile, resample to target_sr if needed."""
     data, sr = sf.read(io.BytesIO(content), dtype="float32")
-    # Convert stereo to mono
+    # Stereo → mono
     if data.ndim > 1:
         data = data.mean(axis=1)
-    # Simple resample if sample rates differ
+    # Resample if needed
     if sr != target_sr:
         import math
         ratio = target_sr / sr
@@ -121,115 +91,148 @@ def load_audio_bytes(content: bytes, target_sr: int = 16000) -> np.ndarray:
     return data
 
 
+def is_silent(audio: np.ndarray, threshold: float = 0.01) -> bool:
+    """Simple VAD: check if audio is mostly silence."""
+    rms = np.sqrt(np.mean(audio ** 2))
+    return rms < threshold
+
+
+# ---------------------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/")
+async def root():
+    return {"status": "ok", "model": MLX_MODEL, "engine": "mlx-whisper"}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "healthy", "model_loaded": _model_ready, "engine": "mlx"}
+
+
 @app.post("/transcribe")
 async def transcribe(
     file: UploadFile = File(...),
-    chunk_length_s: int = 15,
-    add_punctuation: bool = True,
 ):
     """
-    Transcribe an uploaded audio file.
-    Accepts WAV, FLAC, OGG (soundfile-supported formats).
+    Full transcription with word-level timestamps.
     """
-    asr = get_pipeline()
+    import mlx_whisper
 
     content = await file.read()
     logger.info("Transcribing %s (%.1f KB) …", file.filename, len(content) / 1024)
 
     try:
         audio_np = load_audio_bytes(content, target_sr=16000)
-        logger.info("Audio loaded: %.2f s, %d samples", len(audio_np) / 16000, len(audio_np))
+        duration = len(audio_np) / 16000
+        logger.info("Audio: %.2f s, %d samples", duration, len(audio_np))
 
         start = time.time()
-
-        # Pass numpy array + sampling_rate dict to avoid ffmpeg
-        result = asr(
-            {"raw": audio_np, "sampling_rate": 16000},
-            chunk_length_s=chunk_length_s,
-            add_punctuation=add_punctuation,
+        result = mlx_whisper.transcribe(
+            audio_np,
+            path_or_hf_repo=MLX_MODEL,
+            language="ja",
+            word_timestamps=True,
+            condition_on_previous_text=True,
+            verbose=False,
         )
-
         elapsed = time.time() - start
-        logger.info("Transcription done in %.2f s", elapsed)
 
-        # Build a simplified response
-        chunks = result.get("chunks", [])
-        text = result.get("text", "")
-        # If diarization is available, include per-speaker text
-        speaker_texts = {}
-        for key, val in result.items():
-            if key.startswith("text/"):
-                speaker_texts[key] = val
+        text = result.get("text", "").strip()
+        segments = result.get("segments", [])
+        logger.info("Done in %.2f s (%.1fx realtime)", elapsed, duration / max(elapsed, 0.001))
 
-        return JSONResponse(
-            {
-                "text": text,
-                "chunks": chunks,
-                "speakers": speaker_texts,
-                "elapsed_seconds": round(elapsed, 2),
-            }
-        )
+        return JSONResponse({
+            "text": text,
+            "chunks": [
+                {
+                    "text": seg.get("text", "").strip(),
+                    "timestamp": [seg.get("start", 0), seg.get("end", 0)],
+                }
+                for seg in segments
+            ],
+            "elapsed_seconds": round(elapsed, 3),
+            "realtime_factor": round(duration / max(elapsed, 0.001), 1),
+        })
     except Exception as e:
-        logger.error("Transcription error: %s", e)
+        logger.error("Transcription error: %s", e, exc_info=True)
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
 @app.post("/transcribe/raw")
 async def transcribe_raw(
     file: UploadFile = File(...),
-    chunk_length_s: int = 15,
 ):
     """
-    Lightweight transcription endpoint (no diarization/punctuation).
-    Faster for real-time use cases.
+    Ultra-fast lightweight transcription for real-time use.
+    Skips silent audio, no word timestamps.
     """
-    asr = get_pipeline()
+    import mlx_whisper
 
     content = await file.read()
-    logger.info("Raw transcribe: %s (%.1f KB)", file.filename, len(content) / 1024)
 
     try:
         audio_np = load_audio_bytes(content, target_sr=16000)
-        logger.info("Audio loaded: %.2f s, %d samples", len(audio_np) / 16000, len(audio_np))
+        duration = len(audio_np) / 16000
+
+        # Skip if mostly silence
+        if is_silent(audio_np):
+            return JSONResponse({
+                "text": "",
+                "chunks": [],
+                "elapsed_seconds": 0,
+                "skipped": True,
+            })
 
         start = time.time()
-        result = asr(
-            {"raw": audio_np, "sampling_rate": 16000},
-            chunk_length_s=chunk_length_s,
+        result = mlx_whisper.transcribe(
+            audio_np,
+            path_or_hf_repo=MLX_MODEL,
+            language="ja",
+            condition_on_previous_text=False,  # Faster, no context dependency
+            verbose=False,
         )
         elapsed = time.time() - start
 
-        text = result.get("text", "")
-        chunks = result.get("chunks", [])
+        text = result.get("text", "").strip()
+        segments = result.get("segments", [])
 
-        return JSONResponse(
-            {
-                "text": text,
-                "chunks": chunks,
-                "elapsed_seconds": round(elapsed, 2),
-            }
+        logger.info(
+            "Raw: %.2fs audio → %.3fs inference (%.1fx RT) → \"%s\"",
+            duration, elapsed, duration / max(elapsed, 0.001),
+            text[:50],
         )
+
+        return JSONResponse({
+            "text": text,
+            "chunks": [
+                {
+                    "text": seg.get("text", "").strip(),
+                    "timestamp": [seg.get("start", 0), seg.get("end", 0)],
+                }
+                for seg in segments
+            ],
+            "elapsed_seconds": round(elapsed, 3),
+            "realtime_factor": round(duration / max(elapsed, 0.001), 1),
+        })
     except Exception as e:
-        logger.error("Transcription error: %s", e)
+        logger.error("Transcription error: %s", e, exc_info=True)
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
 # ---------------------------------------------------------------------------
-# WebSocket Endpoint (for streaming-like transcription)
+# WebSocket Endpoint
 # ---------------------------------------------------------------------------
 @app.websocket("/ws/transcribe")
 async def websocket_transcribe(ws: WebSocket):
     """
     WebSocket endpoint for near-real-time transcription.
-
-    Protocol:
-    - Client sends binary audio data (WAV chunks) as binary messages.
-    - Server replies with JSON: {"text": "...", "chunks": [...]}
-    - Client can send {"type": "ping"} as text to keep alive.
+    Client sends WAV chunks as binary, server replies with JSON.
     """
+    import mlx_whisper
+
     await ws.accept()
     logger.info("WebSocket client connected")
-    asr = get_pipeline()
 
     try:
         while True:
@@ -243,29 +246,39 @@ async def websocket_transcribe(ws: WebSocket):
 
             if "bytes" in message:
                 audio_bytes = message["bytes"]
-                logger.info("Received %d bytes of audio", len(audio_bytes))
 
                 try:
                     audio_np = load_audio_bytes(audio_bytes, target_sr=16000)
 
+                    if is_silent(audio_np):
+                        await ws.send_json({"type": "silence"})
+                        continue
+
                     start = time.time()
-                    result = asr(
-                        {"raw": audio_np, "sampling_rate": 16000},
-                        chunk_length_s=15,
+                    result = mlx_whisper.transcribe(
+                        audio_np,
+                        path_or_hf_repo=MLX_MODEL,
+                        language="ja",
+                        condition_on_previous_text=False,
+                        verbose=False,
                     )
                     elapsed = time.time() - start
 
-                    text = result.get("text", "")
-                    chunks = result.get("chunks", [])
+                    text = result.get("text", "").strip()
+                    segments = result.get("segments", [])
 
-                    await ws.send_json(
-                        {
-                            "type": "transcription",
-                            "text": text,
-                            "chunks": chunks,
-                            "elapsed_seconds": round(elapsed, 2),
-                        }
-                    )
+                    await ws.send_json({
+                        "type": "transcription",
+                        "text": text,
+                        "chunks": [
+                            {
+                                "text": seg.get("text", "").strip(),
+                                "timestamp": [seg.get("start", 0), seg.get("end", 0)],
+                            }
+                            for seg in segments
+                        ],
+                        "elapsed_seconds": round(elapsed, 3),
+                    })
                 except Exception as e:
                     logger.error("WS transcription error: %s", e)
                     await ws.send_json({"type": "error", "message": str(e)})
@@ -282,12 +295,11 @@ async def websocket_transcribe(ws: WebSocket):
 # ---------------------------------------------------------------------------
 @app.on_event("startup")
 async def startup_event():
-    """Pre-load the model on server startup."""
-    logger.info("Pre-loading ASR model …")
-    # Run model loading in a thread so it doesn't block the event loop
+    """Pre-load the MLX model on server startup."""
+    logger.info("Pre-loading MLX Whisper model …")
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, get_pipeline)
-    logger.info("Server ready!")
+    await loop.run_in_executor(None, warm_up_model)
+    logger.info("Server ready! (MLX engine)")
 
 
 # ---------------------------------------------------------------------------
